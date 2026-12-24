@@ -63,7 +63,7 @@ def basicvsrpp(
     :param tile:            Tile width and height. As too large images result in the out of GPU memory issue, so this
                             tile option will first crop input images into tiles, and then process each of them. Finally,
                             they will be merged into one image. 0 denotes for do not use tile.
-    :param tile_pad:        Pad size for each tile, to remove border artifacts.
+    :param tile_pad:        Pad size for each tile, to remove border artifacts. Tiles are crossfaded over it.
     :param chunk_overlap:   Number of frames shared by two consecutive sequences. They are processed in both and
                             crossfaded, to avoid a visible jump. At most half of length is used. 0 disables it.
     """
@@ -273,6 +273,29 @@ def ndarray_to_frame(array: np.ndarray, frame: vs.VideoFrame) -> vs.VideoFrame:
     return frame
 
 
+def tile_spans(size: int, tile: int, pad: int) -> list[tuple[int, int]]:
+    """Start and end of each tile along one axis, including the padding shared with its neighbours."""
+    return [(max(start - pad, 0), min(start + tile + pad, size)) for start in range(0, size, tile)]
+
+
+def tile_weights(spans: list[tuple[int, int]], scale: int) -> list[torch.Tensor]:
+    """Weights of each tile along one axis: raised cosine crossfades over the shared pixels, adding up to 1."""
+    spans = [(start * scale, end * scale) for start, end in spans]
+    weights = [torch.ones(end - start) for start, end in spans]
+    for i in range(1, len(spans)):
+        shared = spans[i - 1][1] - spans[i][0]
+        if shared > 0:
+            ramp = 0.5 - 0.5 * torch.cos(math.pi * (torch.arange(shared) + 0.5) / shared)
+            weights[i][:shared] *= ramp
+            weights[i - 1][-shared:] *= ramp.flip(0)
+
+    # more than two tiles share pixels if a tile is smaller than the padding
+    total = torch.zeros(spans[-1][1])
+    for (start, end), weight in zip(spans, weights):
+        total[start:end] += weight
+    return [weight / total[start:end] for (start, end), weight in zip(spans, weights)]
+
+
 def tile_process(
     img: torch.Tensor,
     scale: int,
@@ -289,33 +312,16 @@ def tile_process(
     # start with black image
     output = img.new_zeros(output_shape)
 
-    tiles_x = math.ceil(width / tile[0])
-    tiles_y = math.ceil(height / tile[1])
+    spans_x = tile_spans(width, tile[0], tile_pad)
+    spans_y = tile_spans(height, tile[1], tile_pad)
+    weights_x = tile_weights(spans_x, scale)
+    weights_y = tile_weights(spans_y, scale)
 
     # loop over all tiles
-    for y in range(tiles_y):
-        for x in range(tiles_x):
-            # extract tile from input image
-            ofs_x = x * tile[0]
-            ofs_y = y * tile[1]
-
-            # input tile area on total image
-            input_start_x = ofs_x
-            input_end_x = min(ofs_x + tile[0], width)
-            input_start_y = ofs_y
-            input_end_y = min(ofs_y + tile[1], height)
-
-            # input tile area on total image with padding
-            input_start_x_pad = max(input_start_x - tile_pad, 0)
-            input_end_x_pad = min(input_end_x + tile_pad, width)
-            input_start_y_pad = max(input_start_y - tile_pad, 0)
-            input_end_y_pad = min(input_end_y + tile_pad, height)
-
-            # input tile dimensions
-            input_tile_width = input_end_x - input_start_x
-            input_tile_height = input_end_y - input_start_y
-
-            input_tile = img[:, :, :, input_start_y_pad:input_end_y_pad, input_start_x_pad:input_end_x_pad]
+    for (start_y, end_y), weight_y in zip(spans_y, weights_y):
+        for (start_x, end_x), weight_x in zip(spans_x, weights_x):
+            # extract tile with padding from input image
+            input_tile = img[:, :, :, start_y:end_y, start_x:end_x]
             input_tile = input_tile.to(device, non_blocking=True).clamp(0.0, 1.0)
 
             h, w = input_tile.shape[3:]
@@ -327,21 +333,8 @@ def tile_process(
             if need_pad:
                 output_tile = output_tile[:, :, :, : h * scale, : w * scale]
 
-            # output tile area on total image
-            output_start_x = input_start_x * scale
-            output_end_x = input_end_x * scale
-            output_start_y = input_start_y * scale
-            output_end_y = input_end_y * scale
-
-            # output tile area without padding
-            output_start_x_tile = (input_start_x - input_start_x_pad) * scale
-            output_end_x_tile = output_start_x_tile + input_tile_width * scale
-            output_start_y_tile = (input_start_y - input_start_y_pad) * scale
-            output_end_y_tile = output_start_y_tile + input_tile_height * scale
-
-            # put tile into output image
-            output[:, :, :, output_start_y:output_end_y, output_start_x:output_end_x] = output_tile[
-                :, :, :, output_start_y_tile:output_end_y_tile, output_start_x_tile:output_end_x_tile
-            ]
+            # blend tile into output image
+            output_tile = output_tile * (weight_y[:, None] * weight_x).to(output_tile)
+            output[:, :, :, start_y * scale : end_y * scale, start_x * scale : end_x * scale] += output_tile.to(output)
 
     return output
