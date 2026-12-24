@@ -25,6 +25,9 @@ def flow_warp(x, flow, interpolation="bilinear", padding_mode="zeros", align_cor
             f"The spatial sizes of input ({x.size()[-2:]}) and " f"flow ({flow.size()[1:3]}) are not the same."
         )
     _, _, h, w = x.size()
+    dtype = x.dtype
+    # positions in full precision: half precision only has steps of 1/8 pixel from pixel 128 on, 1/4 from 256 on
+    x, flow = x.float(), flow.float()
     # create mesh grid
     device = flow.device
     # torch.meshgrid has been modified in 1.10.0 (compatibility with previous
@@ -49,4 +52,4 @@ def flow_warp(x, flow, interpolation="bilinear", padding_mode="zeros", align_cor
     grid_flow = torch.stack((grid_flow_x, grid_flow_y), dim=3)
     grid_flow = grid_flow.type(x.type())
     output = F.grid_sample(x, grid_flow, mode=interpolation, padding_mode=padding_mode, align_corners=align_corners)
-    return output
+    return output.to(dtype)

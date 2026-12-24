@@ -384,13 +384,15 @@ class SecondOrderDeformableAlignment(DeformConv2d):
         # mask
         mask = torch.sigmoid(mask)
 
+        # it calculates the sampling positions in the precision of its inputs, and half precision is too coarse
+        # for them: steps of 1/4 pixel from pixel 256 on
         return deform_conv2d(
-            x,
-            offset,
-            self.weight,
-            self.bias,
+            x.float(),
+            offset.float(),
+            self.weight.float(),
+            self.bias.float(),
             self.stride,
             self.padding,
             self.dilation,
-            mask,
-        )
+            mask.float(),
+        ).to(x.dtype)
