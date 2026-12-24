@@ -290,18 +290,15 @@ class BasicVSRPlusPlusNet(BaseModule):
             )
 
         feats = {}
-        # compute spatial features
-        if self.cpu_cache:
-            feats["spatial"] = []
-            for i in range(0, t):
-                feat = self.feat_extract(lqs[:, i, :, :, :]).cpu()
-                feats["spatial"].append(feat)
+        # compute spatial features, one frame at a time: all at once would set the VRAM peak of the whole network
+        feats["spatial"] = []
+        for i in range(0, t):
+            feat = self.feat_extract(lqs[:, i, :, :, :])
+            if self.cpu_cache:
+                feat = feat.cpu()
                 torch.cuda.empty_cache()
-        else:
-            feats_ = self.feat_extract(lqs.view(-1, c, h, w))
-            h, w = feats_.shape[2:]
-            feats_ = feats_.view(n, t, -1, h, w)
-            feats["spatial"] = [feats_[:, i, :, :, :] for i in range(0, t)]
+            feats["spatial"].append(feat)
+        h, w = feats["spatial"][0].shape[2:]
 
         # compute optical flow using the low-res inputs
         assert lqs_downsample.size(3) >= 64 and lqs_downsample.size(4) >= 64, (
