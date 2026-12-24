@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import warnings
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -37,6 +38,7 @@ def basicvsrpp(
     cpu_cache: bool = False,
     tile: list[int] = [0, 0],
     tile_pad: int = 16,
+    chunk_overlap: int = 8,
 ) -> vs.VideoNode:
     """Improving Video Super-Resolution with Enhanced Propagation and Alignment
 
@@ -62,6 +64,8 @@ def basicvsrpp(
                             tile option will first crop input images into tiles, and then process each of them. Finally,
                             they will be merged into one image. 0 denotes for do not use tile.
     :param tile_pad:        Pad size for each tile, to remove border artifacts.
+    :param chunk_overlap:   Number of frames shared by two consecutive sequences. They are processed in both and
+                            crossfaded, to avoid a visible jump. At most half of length is used. 0 disables it.
     """
     if not isinstance(clip, vs.VideoNode):
         raise vs.Error("basicvsrpp: this is not a clip")
@@ -77,6 +81,9 @@ def basicvsrpp(
 
     if length < 1:
         raise vs.Error("basicvsrpp: length must be at least 1")
+
+    if chunk_overlap < 0:
+        raise vs.Error("basicvsrpp: chunk_overlap must be at least 0")
 
     if not isinstance(tile, list) or len(tile) != 2:
         raise vs.Error("basicvsrpp: tile must be a list with 2 items")
@@ -186,12 +193,13 @@ def basicvsrpp(
         pad_w = math.ceil(max(clip.width, min_res) / modulo) * modulo
         pad_h = math.ceil(max(clip.height, min_res) / modulo) * modulo
 
-    cache = {}
+    chunks = chunk_bounds(clip.num_frames, length, min(chunk_overlap, length // 2))
+    cache: OrderedDict[int, np.ndarray] = OrderedDict()
     # torch keeps a CPU heap per thread and never returns it: on the changing frame threads every new one adds memory
     worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="vsbasicvsrpp")
 
     @torch.inference_mode()
-    def process(n: int, frames: list[vs.VideoFrame]) -> None:
+    def process(frames: list[vs.VideoFrame]) -> np.ndarray:
         img = torch.stack([frame_to_tensor(frame) for frame in frames]).unsqueeze(0)
 
         if all(t > 0 for t in tile):
@@ -207,22 +215,52 @@ def basicvsrpp(
             if need_pad:
                 output = output[:, :, :, : h * scale, : w * scale]
 
-        output = output.squeeze(0).detach().cpu().numpy()
-        for i in range(output.shape[0]):
-            cache[str(n + i)] = output[i]
+        return output.squeeze(0).detach().cpu().numpy()
+
+    def get_chunk(idx: int) -> np.ndarray:
+        if idx not in cache:
+            # frames can be requested slightly out of order, so keep the previous chunks for a while
+            while len(cache) >= 3:
+                cache.popitem(last=False)
+            # fetched here: only the frame thread knows the VapourSynth environment
+            frames = [clip.get_frame(i) for i in range(*chunks[idx])]
+            cache[idx] = worker.submit(process, frames).result()
+        cache.move_to_end(idx)
+        return cache[idx]
 
     def inference(n: int, f: list[vs.VideoFrame]) -> vs.VideoFrame:
-        if str(n) not in cache:
-            cache.clear()
-            # fetched here: only the frame thread knows the VapourSynth environment
-            frames = [f[0]] + [clip.get_frame(i) for i in range(n + 1, min(n + length, clip.num_frames))]
-            worker.submit(process, n, frames).result()
-
-        return ndarray_to_frame(cache[str(n)], f[1].copy())
+        weights = chunk_weights(chunks, n)
+        if len(weights) == 1:
+            idx = next(iter(weights))
+            output = get_chunk(idx)[n - chunks[idx][0]]
+        else:
+            output = sum(get_chunk(idx)[n - chunks[idx][0]].astype(np.float32) * w for idx, w in weights.items())
+        return ndarray_to_frame(output, f[1].copy())
 
     new_clip = clip.std.BlankClip(width=clip.width * scale, height=clip.height * scale, keep=True)
     new_clip = new_clip.std.CopyFrameProps(clip)
     return new_clip.std.ModifyFrame([clip, new_clip], inference)
+
+
+def chunk_bounds(num_frames: int, length: int, overlap: int) -> list[tuple[int, int]]:
+    """Split the clip into chunks of the given length; the last one is shifted back to be a full chunk as well."""
+    last = max(num_frames - length, 0)
+    return [(start, min(start + length, num_frames)) for start in [*range(0, last, length - overlap), last]]
+
+
+def chunk_weights(chunks: list[tuple[int, int]], n: int) -> dict[int, float]:
+    """Weight of each chunk containing frame n: linear crossfades over the shared frames, adding up to 1."""
+    weights = {}
+    for idx, (start, end) in enumerate(chunks):
+        if start <= n < end:
+            weight = 1.0
+            if idx > 0 and n < (prev_end := chunks[idx - 1][1]):
+                weight *= (n - start + 1) / (prev_end - start + 1)
+            if idx < len(chunks) - 1 and n >= (next_start := chunks[idx + 1][0]):
+                weight *= (end - n) / (end - next_start + 1)
+            weights[idx] = weight
+    total = sum(weights.values())
+    return {idx: weight / total for idx, weight in weights.items()}
 
 
 def frame_to_tensor(frame: vs.VideoFrame) -> torch.Tensor:
