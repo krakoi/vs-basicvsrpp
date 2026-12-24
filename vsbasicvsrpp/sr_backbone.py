@@ -59,4 +59,6 @@ class ResidualBlockNoBN(nn.Module):
 
         identity = x
         out = self.conv2(self.relu(self.conv1(x)))
-        return identity + out * self.res_scale
+        if self.res_scale != 1.0:
+            out = out * self.res_scale
+        return identity + out

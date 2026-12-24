@@ -175,7 +175,8 @@ def basicvsrpp(
 
     module = MODELS.build(cfg)
     load_checkpoint(module, model_path, map_location="cpu", logger="silent")
-    module.eval().to(device, dtype)
+    # the GPU convolutions work in this layout, with any other one PyTorch converts around each of them
+    module.eval().to(device, dtype, memory_format=torch.channels_last)
 
     if is_low_res_input:
         min_res = 64
